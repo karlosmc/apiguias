@@ -8,6 +8,7 @@ use App\Models\Empresa;
 use App\Models\EstadoElectronico;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\Pool;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Http;
@@ -160,6 +161,112 @@ class FacturacionApiService
         }
 
         return null;
+    }
+
+    /**
+     * Descarga en lote, para el ZIP del panel de guías: el XML, el CDR (solo el
+     * XML de respuesta que trae dentro) o el PDF de SUNAT de cada guía.
+     *
+     * La API no tiene descarga masiva: se pide archivo por archivo, de a
+     * `$paralelo` a la vez. El PDF de SUNAT que la API no tenga (404 o sin
+     * conexión) se baja directo del enlace del QR, como en la descarga individual.
+     *
+     * @param  EstadoElectronico[]  $estados  con `fe_id`
+     * @param  string  $tipo  xml | cdr | pdf
+     * @return array<int, array{contenido: ?string, error: ?string}> por id de estado_electronico
+     */
+    public function archivosEnLote(array $estados, $tipo, $paralelo = 10)
+    {
+        $resultado = [];
+        $token = (string) $this->token();
+        $timeout = (int) config('services.facturacion.timeout', 30);
+        $query = $tipo === 'pdf' ? ['formato' => 'sunat'] : [];
+
+        foreach (array_chunk($estados, $paralelo) as $grupo) {
+            $respuestas = Http::pool(function (Pool $pool) use ($grupo, $tipo, $token, $timeout, $query) {
+                foreach ($grupo as $estado) {
+                    $pool->as((string) $estado->id)
+                        ->withToken($token)
+                        ->acceptJson()
+                        ->connectTimeout(10)
+                        ->timeout($timeout)
+                        ->get($this->url("documents/{$estado->fe_id}/{$tipo}"), $query);
+                }
+            });
+
+            foreach ($grupo as $estado) {
+                $resultado[$estado->id] = $this->contenidoDeLote($estado, $tipo, $respuestas[(string) $estado->id] ?? null);
+            }
+        }
+
+        return $resultado;
+    }
+
+    /** @return array{contenido: ?string, error: ?string} */
+    private function contenidoDeLote(EstadoElectronico $estado, $tipo, $respuesta)
+    {
+        $ok = $respuesta instanceof Response && $respuesta->successful();
+
+        // PDF de SUNAT que la API no tiene (404) o que no respondió: directo del QR
+        if ($tipo === 'pdf' && ! $ok && (! $respuesta instanceof Response || $respuesta->status() === 404)) {
+            $pdf = $this->pdfSunatDirecto($estado);
+
+            return $pdf !== null
+                ? ['contenido' => $pdf, 'error' => null]
+                : ['contenido' => null, 'error' => 'el PDF de SUNAT aún no está disponible'];
+        }
+
+        if (! $respuesta instanceof Response) {
+            return ['contenido' => null, 'error' => 'no se pudo contactar a la API de facturación'];
+        }
+
+        if (! $ok) {
+            $motivo = $respuesta->json('message') ?? $respuesta->json('error');
+            $motivo = is_string($motivo) && $motivo !== '' ? $motivo : "la API respondió {$respuesta->status()}";
+
+            return ['contenido' => null, 'error' => $respuesta->status() === 404 && $tipo === 'cdr' ? 'todavía no tiene CDR' : $motivo];
+        }
+
+        if ($tipo === 'cdr') {
+            $xml = $this->xmlDelCdr($respuesta->body());
+
+            return $xml !== null
+                ? ['contenido' => $xml, 'error' => null]
+                : ['contenido' => null, 'error' => 'el CDR no trae un XML de respuesta'];
+        }
+
+        return ['contenido' => $respuesta->body(), 'error' => null];
+    }
+
+    /** XML de respuesta de SUNAT (R-*.xml) que viene dentro del ZIP del CDR. */
+    private function xmlDelCdr($binario)
+    {
+        if (str_starts_with(ltrim($binario), '<')) {
+            return $binario; // ya es el XML
+        }
+
+        $temporal = tempnam(sys_get_temp_dir(), 'cdr');
+        file_put_contents($temporal, $binario);
+
+        try {
+            $zip = new \ZipArchive();
+            if ($zip->open($temporal) !== true) {
+                return null;
+            }
+
+            $xml = null;
+            for ($i = 0; $i < $zip->numFiles; $i++) {
+                if (str_ends_with(strtolower((string) $zip->getNameIndex($i)), '.xml')) {
+                    $xml = $zip->getFromIndex($i);
+                    break;
+                }
+            }
+            $zip->close();
+
+            return $xml === false ? null : $xml;
+        } finally {
+            @unlink($temporal);
+        }
     }
 
     /**

@@ -5,6 +5,8 @@ namespace App\Http\Controllers;
 use App\Models\Despatch;
 use Illuminate\Http\Request;
 use App\Models\EstadoElectronico;
+use App\Services\FacturacionApiService;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Log;
@@ -114,14 +116,40 @@ class EstadoElectronicoController extends Controller
         // return new EstadoElectronicoCollection($estadoElectronico);
     }
 
-    public function descargar(Request $request)
+    /** Máximo de guías por descarga masiva (ZIP o lista hash). */
+    public const MAXIMO_DESCARGA = 300;
+
+    /**
+     * Descarga masiva del panel de guías con los filtros de la búsqueda
+     *
+     * `type`: `xml`, `pdf` (el de SUNAT), `cdr` (el XML de respuesta que trae
+     * dentro) o `hash` (Excel con fecha, serie, número y hash QR). Exige
+     * `fecha_inicio` y `fecha_fin` del mismo mes y como máximo 300 guías.
+     * Lo que no se pudo bajar queda listado en un txt dentro del ZIP.
+     */
+    public function descargar(Request $request, FacturacionApiService $service)
     {
-        $query = EstadoElectronico::with('despatch.usuario');
+        $type = $request->input('type', 'pdf'); // Por defecto PDF
+
+        $tiposValidos = ['pdf', 'xml', 'cdr', 'hash'];
+        if (!in_array($type, $tiposValidos)) {
+            return response()->json([
+                'exito' => false,
+                'error' => 'Tipo de archivo no válido',
+                'message' => 'Los tipos válidos son: ' . implode(', ', $tiposValidos)
+            ], 400);
+        }
+
+        if (!$this->mismoMes($request->input('fecha_inicio'), $request->input('fecha_fin'))) {
+            $mensaje = 'Solo se puede descargar comprobantes dentro del mismo mes: elige la fecha de inicio y de fin del mismo mes.';
+
+            return response()->json(['exito' => false, 'error' => $mensaje, 'message' => $mensaje], 422);
+        }
+
+        $query = EstadoElectronico::query();
 
         $user = Auth::user();
         $id = $user->id;
-
-        $url = ENV('DB_ELECTRONICO_HOST', '');
 
         if ($user->perfil !== 'admin') {
             $query->whereHas('despatch', function ($query) use ($id) {
@@ -141,47 +169,56 @@ class EstadoElectronicoController extends Controller
             $query->where('fecha', $request->input('fecha'));
         }
 
-        if ($request->has('fecha_inicio') && $request->has('fecha_fin')) {
-            $query->whereBetween('fecha', [$request->input('fecha_inicio'), $request->input('fecha_fin')]);
-        }
-        
+        $query->whereBetween('fecha', [$request->input('fecha_inicio'), $request->input('fecha_fin')]);
+
         if ($request->has('estado')) {
             $query->where('estado', $request->input('estado'));
         }
 
-        $estadosElectronicos = $query->get();
+        $total = (clone $query)->count();
 
-        // return response()->json([
-        //     'success' => true,
-        //     'data' => "hola",
-        // ]);
-        
-        // Validar que existan registros
-        if ($estadosElectronicos->isEmpty()) {
+        if ($total === 0) {
             return response()->json([
+                'exito' => false,
                 'error' => 'No se encontraron registros con los filtros especificados',
                 'message' => 'No hay documentos para descargar'
             ], 404);
         }
 
-        $type = $request->input('type', 'pdf'); // Por defecto PDF
+        if ($total > self::MAXIMO_DESCARGA) {
+            $mensaje = "La consulta tiene {$total} guías y el máximo por descarga es " . self::MAXIMO_DESCARGA . '. Acota los filtros (fechas, serie o estado).';
 
-        // Validar tipo
-        $tiposValidos = ['pdf', 'xml', 'cdr', 'hash'];
-        if (!in_array($type, $tiposValidos)) {
-            return response()->json([
-                'error' => 'Tipo de archivo no válido',
-                'message' => 'Los tipos válidos son: ' . implode(', ', $tiposValidos)
-            ], 400);
+            return response()->json(['exito' => false, 'error' => $mensaje, 'message' => $mensaje], 422);
         }
 
-        // Si es tipo hash, generar Excel
+        $estadosElectronicos = $query->orderBy('fecha')->orderBy('serie')->orderBy('numero')->get();
+
         if ($type === 'hash') {
             return $this->generarExcelHash($estadosElectronicos);
         }
 
-        // Para otros tipos (pdf, xml, cdr), generar ZIP
-        return $this->generarZipArchivos($estadosElectronicos, $type,$url);
+        return $this->generarZipArchivos($estadosElectronicos, $type, $service);
+    }
+
+    /** Fechas Y-m-d válidas, en orden y del mismo mes. */
+    private function mismoMes($inicio, $fin)
+    {
+        $formato = '/^\d{4}-\d{2}-\d{2}$/';
+        if (!is_string($inicio) || !is_string($fin) || !preg_match($formato, $inicio) || !preg_match($formato, $fin)) {
+            return false;
+        }
+
+        try {
+            $desde = Carbon::createFromFormat('!Y-m-d', $inicio);
+            $hasta = Carbon::createFromFormat('!Y-m-d', $fin);
+        } catch (\Throwable $e) {
+            return false;
+        }
+
+        return $desde->format('Y-m-d') === $inicio
+            && $hasta->format('Y-m-d') === $fin
+            && $desde->lte($hasta)
+            && $desde->format('Y-m') === $hasta->format('Y-m');
     }
 
     private function generarExcelHash($estadosElectronicos)
@@ -223,95 +260,77 @@ class EstadoElectronicoController extends Controller
         }
     }
 
-    private function generarZipArchivos($estadosElectronicos, $type,$url)
+    private function generarZipArchivos($estadosElectronicos, $type, FacturacionApiService $service)
     {
-        try {
-            // Mapear tipos a columnas de la base de datos
-            $columnMapping = [
-                'xml' => 'rutaXml',
-                'pdf' => 'rutaPdf',
-                'cdr' => 'rutaCdr'
-            ];
+        // Hasta 300 archivos de a 10 en paralelo: más que los 30 s por defecto de PHP
+        @set_time_limit(600);
 
-            if (!isset($columnMapping[$type])) {
-                return response()->json(['error' => 'Tipo de archivo no válido'], 400);
+        try {
+            // Guías enviadas por la API de facturación: los archivos están allá
+            $conApi = $estadosElectronicos->filter(fn ($estado) => !empty($estado->fe_id))->values()->all();
+            $deApi = [];
+            if ($conApi) {
+                if ($falta = $service->faltaConfigurar()) {
+                    return response()->json(['exito' => false, 'error' => $falta, 'message' => $falta], 503);
+                }
+                $deApi = $service->archivosEnLote($conApi, $type);
             }
 
-            $columnaRuta = $columnMapping[$type];
-            // echo $columnaRuta;
-
-            // Crear archivo temporal para ZIP
             $zipFilename = 'documentos_' . $type . '_' . date('Y-m-d_H-i-s') . '.zip';
-            $zipPath = tempnam(sys_get_temp_dir(), $zipFilename);
-            
+            $zipPath = tempnam(sys_get_temp_dir(), 'zip');
+
             $zip = new ZipArchive();
-            if ($zip->open($zipPath, ZipArchive::CREATE) !== TRUE) {
-                return response()->json(['error' => 'No se pudo crear el archivo ZIP'], 500);
+            if ($zip->open($zipPath, ZipArchive::OVERWRITE) !== TRUE) {
+                return response()->json(['exito' => false, 'error' => 'No se pudo crear el archivo ZIP'], 500);
             }
 
             $archivosNoEncontrados = [];
             $archivosEncontrados = 0;
 
             foreach ($estadosElectronicos as $estado) {
-                $rutaArchivo = trim($url . $estado->$columnaRuta);
                 $nombreDocumento = $estado->serie . '-' . $estado->numero;
-                
 
-                // Verificar si es una URL HTTP o una ruta local
-                if (filter_var($rutaArchivo, FILTER_VALIDATE_URL)) {
-                    // Es una URL, intentar descargar el contenido
-                    $contenidoArchivo = $this->descargarArchivoDesdeURL($rutaArchivo);
-                    
-                    if ($contenidoArchivo !== false) {
-                        // Si se descargó correctamente, agregarlo al ZIP
-                        $extension = pathinfo($rutaArchivo, PATHINFO_EXTENSION);
-                        $nombreArchivo = $nombreDocumento . '.' . $extension;
-                        $zip->addFromString($nombreArchivo, $contenidoArchivo);
+                if (!empty($estado->fe_id)) {
+                    $archivo = $deApi[$estado->id] ?? ['contenido' => null, 'error' => 'sin respuesta'];
+
+                    if ($archivo['contenido'] !== null) {
+                        $nombreArchivo = match ($type) {
+                            'cdr' => "R-{$nombreDocumento}.xml",
+                            'pdf' => "{$nombreDocumento}.pdf",
+                            default => "{$nombreDocumento}.xml",
+                        };
+                        $zip->addFromString($nombreArchivo, $archivo['contenido']);
                         $archivosEncontrados++;
                     } else {
-                        // Si no se pudo descargar, agregar a la lista de no encontrados
-                        $archivosNoEncontrados[] = $nombreDocumento;
+                        $archivosNoEncontrados[] = "{$nombreDocumento} - {$archivo['error']}";
                     }
+
+                    continue;
+                }
+
+                // Guías del flujo antiguo: rutas guardadas en la guía
+                if ($this->agregarArchivoAntiguo($zip, $estado, $type, $nombreDocumento)) {
+                    $archivosEncontrados++;
                 } else {
-                    // Es una ruta local, usar file_exists
-                    if ($rutaArchivo && file_exists($rutaArchivo)) {
-                        $extension = pathinfo($rutaArchivo, PATHINFO_EXTENSION);
-                        $nombreArchivo = $nombreDocumento . '.' . $extension;
-                        $zip->addFile($rutaArchivo, $nombreArchivo);
-                        $archivosEncontrados++;
-                    } else {
-                        $archivosNoEncontrados[] = $nombreDocumento;
-                    }
+                    $archivosNoEncontrados[] = "{$nombreDocumento} - no existe";
                 }
             }
 
-            // Si hay archivos no encontrados, crear un archivo TXT
             if (!empty($archivosNoEncontrados)) {
-                $contenidoTxt = "Archivos no encontrados:\n\n";
-                foreach ($archivosNoEncontrados as $archivo) {
-                    $contenidoTxt .= $archivo . " - no existe\n";
-                }
-                
-                $txtFilename = 'archivos_no_encontrados.txt';
-                $txtPath = tempnam(sys_get_temp_dir(), $txtFilename);
-                file_put_contents($txtPath, $contenidoTxt);
-                
-                $zip->addFile($txtPath, $txtFilename);
+                $contenidoTxt = "Archivos no encontrados:\n\n" . implode("\n", $archivosNoEncontrados) . "\n";
+                $zip->addFromString('archivos_no_encontrados.txt', $contenidoTxt);
             }
 
             $zip->close();
 
-            // Limpiar archivo TXT temporal si se creó
-            if (!empty($archivosNoEncontrados) && isset($txtPath) && file_exists($txtPath)) {
-                unlink($txtPath);
-            }
-
-            // Si no se encontró ningún archivo, retornar error
             if ($archivosEncontrados === 0) {
-                unlink($zipPath); // Limpiar ZIP vacío
+                @unlink($zipPath);
+
                 return response()->json([
+                    'exito' => false,
                     'error' => 'No se encontraron archivos para descargar',
-                    'message' => 'Todos los archivos solicitados no existen en el servidor'
+                    'message' => 'Ninguna de las guías de la consulta tiene ese archivo disponible',
+                    'detalle' => $archivosNoEncontrados,
                 ], 404);
             }
 
@@ -320,14 +339,49 @@ class EstadoElectronicoController extends Controller
                 'Content-Disposition' => 'attachment; filename="' . $zipFilename . '"',
                 'Access-Control-Expose-Headers' => 'Content-Disposition'
             ])->deleteFileAfterSend(true);
-            
+
         } catch (\Exception $e) {
+            Log::error('Error al generar el ZIP de guías.', ['tipo' => $type, 'error' => $e->getMessage()]);
+
             return response()->json([
+                'exito' => false,
                 'error' => 'Error al generar archivo ZIP',
                 'message' => $e->getMessage()
             ], 500);
         }
     }
+
+    /** Agrega al ZIP el archivo de una guía del flujo antiguo (rutaXml/rutaPdf/rutaCdr). */
+    private function agregarArchivoAntiguo(ZipArchive $zip, EstadoElectronico $estado, $type, $nombreDocumento)
+    {
+        $columna = ['xml' => 'rutaXml', 'pdf' => 'rutaPdf', 'cdr' => 'rutaCdr'][$type];
+
+        if (trim((string) $estado->$columna) === '') {
+            return false;
+        }
+
+        $rutaArchivo = trim(config('services.electronico.host', '') . $estado->$columna);
+        $nombreArchivo = $nombreDocumento . '.' . pathinfo($rutaArchivo, PATHINFO_EXTENSION);
+
+        if (filter_var($rutaArchivo, FILTER_VALIDATE_URL)) {
+            $contenido = $this->descargarArchivoDesdeURL($rutaArchivo);
+            if ($contenido === false) {
+                return false;
+            }
+            $zip->addFromString($nombreArchivo, $contenido);
+
+            return true;
+        }
+
+        if (file_exists($rutaArchivo)) {
+            $zip->addFile($rutaArchivo, $nombreArchivo);
+
+            return true;
+        }
+
+        return false;
+    }
+
     /**
      * Show the form for creating a new resource.
      *

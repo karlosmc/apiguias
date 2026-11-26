@@ -75,4 +75,10 @@ return [
         'timeout' => env('FE_API_TIMEOUT', 30),
     ],
 
+    // Flujo antiguo: prefijo de las rutas rutaXml/rutaPdf/rutaCdr de las guías
+    // que no pasaron por la API de facturación (descarga masiva del panel).
+    'electronico' => [
+        'host' => env('DB_ELECTRONICO_HOST', ''),
+    ],
+
 ];
